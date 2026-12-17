@@ -199,7 +199,7 @@ export async function performBackup(env: Env, triggerSource: string = 'cron'): P
     } else {
       // Fallback: Aggregate core entities directly from live API resources
       console.log(`[Backup Fallback] /api/backup/export/ returned ${primaryResp.status}. Aggregating core resources directly...`);
-      const apiRoot = env.API_ROOT_URL || 'https://washnlaundry-backend.onrender.com/api/';
+      const apiRoot = env.API_ROOT_URL || 'https://washnlaundry-backend-p7f2.onrender.com/api/';
       const endpoints = ['orders', 'customers', 'staff', 'expenses', 'credits', 'categories', 'items'];
       const snapshot: Record<string, any> = {
         timestamp: now.toISOString(),
