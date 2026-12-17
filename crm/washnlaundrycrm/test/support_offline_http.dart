@@ -27,6 +27,15 @@ Future<T> withFakeDemoServer<T>(Future<T> Function() body, {List<String>? calls}
               }),
               201);
         }
+        if (request.url.path.endsWith('/me/')) {
+          return http.Response(
+              jsonEncode({
+                'role': 'owner',
+                'email': 'demo@washnlaundry.com',
+                'shop': {'id': 1, 'slug': 'demo-abc', 'name': 'Demo Laundry'},
+              }),
+              200);
+        }
         return http.Response('{"ok": true}', 200);
       }),
     );

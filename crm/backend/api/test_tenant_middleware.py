@@ -1,3 +1,5 @@
+from unittest import mock
+
 from django.test import TestCase
 from rest_framework.test import APIClient
 
@@ -88,3 +90,43 @@ class TenantMiddlewareTests(TestCase):
         data_beta = res_beta.json()
         self.assertEqual(data_beta['total_revenue'], 1200.0)
         self.assertEqual(data_beta['total_orders'], 1)
+
+    def test_health_succeeds_without_tenant_or_with_stale_tenant(self):
+        """GET /api/health/ pings the DB without requiring X-Tenant-ID or valid auth."""
+        res = self.client.get('/api/health/')
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json(), {'status': 'ok', 'database': 'ok'})
+
+        stale = self.client.get(
+            '/api/health/',
+            HTTP_X_TENANT_ID='deleted-demo-shop',
+            HTTP_AUTHORIZATION='Bearer demo.expired',
+        )
+        self.assertEqual(stale.status_code, 200)
+        self.assertEqual(stale.json(), {'status': 'ok', 'database': 'ok'})
+
+    def test_health_returns_503_when_database_ping_fails(self):
+        with mock.patch('api.views._ping_database', side_effect=RuntimeError('db down')):
+            res = self.client.get('/api/health/')
+        self.assertEqual(res.status_code, 503)
+        self.assertEqual(res.json(), {'status': 'error', 'database': 'unavailable'})
+
+    def test_duplicate_customer_phone_in_same_shop_returns_400(self):
+        """Duplicate (shop, phone) returns 400 validation error instead of 500 IntegrityError."""
+        res = self.client.post(
+            '/api/customers/',
+            {'name': 'Duplicate Phone', 'phone': self.cust_alpha.phone},
+            format='json',
+            HTTP_X_TENANT_ID=self.shop_alpha.slug,
+        )
+        self.assertEqual(res.status_code, 400)
+        self.assertIn('already exists', str(res.json()))
+
+        # Same phone in a different shop is allowed.
+        other = self.client.post(
+            '/api/customers/',
+            {'name': 'Cross Shop Customer', 'phone': self.cust_alpha.phone},
+            format='json',
+            HTTP_X_TENANT_ID=self.shop_beta.slug,
+        )
+        self.assertEqual(other.status_code, 201)

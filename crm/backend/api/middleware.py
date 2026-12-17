@@ -19,7 +19,7 @@ class TenantMiddleware:
 
     # Paths that work without a tenant: they look at the caller's memberships.
     # (The customer portal is cross-shop: a customer's rows are bound to them, not a tenant.)
-    TENANTLESS_PREFIXES = ('/api/me/', '/api/shops/', '/api/auth/', '/api/customer/', '/api/link-requests/',
+    TENANTLESS_PREFIXES = ('/api/health/', '/api/me/', '/api/shops/', '/api/auth/', '/api/customer/', '/api/link-requests/',
                           '/api/demo/', '/api/leads/', '/api/rag/')
 
     EXCLUDED_SUBDOMAINS = {'app', 'customer', 'www', 'api', 'localhost', '127', 'admin', 'testserver'}
@@ -28,6 +28,11 @@ class TenantMiddleware:
         self.get_response = get_response
 
     def __call__(self, request):
+        if request.path.startswith('/api/health/'):
+            request.shop = None
+            set_current_tenant(None)
+            return self.get_response(request)
+
         shop = self.resolve_tenant(request)
 
         # Sign-in, /me and the other tenantless endpoints must work whatever shop a client

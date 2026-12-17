@@ -99,11 +99,6 @@ class AuthProvider extends ChangeNotifier {
 
   /// Fetches `/api/me/` and stores the role. Safe to call again to retry.
   Future<void> refreshRole() async {
-    if (_isDemo) {
-      _role = 'owner';
-      notifyListeners();
-      return;
-    }
     if (_account == null && _appToken == null) return;
     _roleLoading = true;
     _roleError = null;
@@ -140,6 +135,8 @@ class AuthProvider extends ChangeNotifier {
           'is_signed_in',
           'is_demo',
           'app_token',
+          'demo_shop',
+          'active_tenant_id',
           'user_email',
           'user_name',
         ]) {
@@ -150,7 +147,6 @@ class AuthProvider extends ChangeNotifier {
       _persistedEmail = prefs.getString('user_email');
       _persistedName = prefs.getString('user_name');
       _isDemo = prefs.getBool('is_demo') ?? false;
-      if (_isDemo) _role = 'owner';
       _appToken = prefs.getString('app_token');
       _demoShopSlug = prefs.getString('demo_shop');
       // A demo flag without its sandbox (e.g. left over from an older build)

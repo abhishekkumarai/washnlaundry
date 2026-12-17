@@ -10,6 +10,7 @@ from .models import (
     OrderStatus, Expense, Credit, CreditCategory, Staff, Attendance, SalaryPayment, SalaryAdvance,
     ServiceArea, TimeSlot, MetaSettings, MetaPost, MetaMessage, MetaLead, OrderMedia,
 )
+from .tenancy import get_current_tenant
 from .validators import validate_mobile_10_digit
 
 
@@ -77,6 +78,19 @@ class CustomerSerializer(TenantModelSerializer):
                         {f: 'Only the shop owner can change this field.' for f in changed})
                 logger.warning('Customer %s: %s changed by %s', inst.pk, ','.join(changed),
                                getattr(getattr(request, 'user', None), 'email', 'unknown'))
+        # Check per-shop phone uniqueness here because `shop` is read-only on
+        # TenantModelSerializer, so DRF's UniqueTogetherValidator does not run
+        # and duplicate phones otherwise hit Postgres IntegrityError (500).
+        shop = get_current_tenant() or (inst.shop if inst is not None else None)
+        phone = attrs.get('phone')
+        if shop is not None and phone:
+            qs = Customer.all_objects.filter(shop=shop, phone=phone)
+            if inst is not None:
+                qs = qs.exclude(pk=inst.pk)
+            if qs.exists():
+                raise serializers.ValidationError(
+                    {'phone': 'A customer with this phone number already exists in this shop.'}
+                )
         return attrs
 
 
