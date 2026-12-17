@@ -723,6 +723,26 @@ class OrderViewSet(viewsets.ModelViewSet):
     serializer_class = OrderSerializer
     pagination_class = StandardPagination
 
+    def list(self, request, *args, **kwargs):
+        queryset = self.filter_queryset(self.get_queryset())
+        page = self.paginate_queryset(queryset)
+        items = page if page is not None else list(queryset)
+        from .media_storage import get_storage
+        from .models import OrderMedia
+        storage = get_storage()
+        prefetch = getattr(storage, 'prefetch_read_urls', None)
+        ctx = self.get_serializer_context()
+        if prefetch:
+            media_list = [
+                m for o in items for m in o.media.all()
+                if m.status == OrderMedia.READY
+            ]
+            ctx['media_urls'] = prefetch(media_list)
+        serializer = self.get_serializer(items, many=True, context=ctx)
+        if page is not None:
+            return self.get_paginated_response(serializer.data)
+        return Response(serializer.data)
+
     def get_queryset(self):
         qs = Order.objects.prefetch_related('items', 'media').all().order_by('-created_at')
         # A signed-in customer only ever sees orders linked to their own Customer

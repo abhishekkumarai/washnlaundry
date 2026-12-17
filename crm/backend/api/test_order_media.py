@@ -253,16 +253,19 @@ class SupabaseStorageTests(TestCase):
             self.assertEqual(ms.get_storage().name, 'database')
 
     def test_upload_read_size_and_delete(self):
+        from django.core.cache import cache
+        cache.clear()
         shop = Shop.objects.create(name='SB Shop', slug='sb-shop')
         media = OrderMedia(id='22222222-2222-2222-2222-222222222222', shop=shop, kind='IMAGE',
                            content_type='image/jpeg', storage_key=f'orders/{shop.id}/pic.jpg')
         with mock.patch.dict('os.environ', self.ENV), \
-             mock.patch('api.media_storage.requests.post') as m_post, \
-             mock.patch('api.media_storage.requests.get') as m_get, \
-             mock.patch('api.media_storage.requests.delete') as m_del:
+             mock.patch.object(ms.SupabaseStorage._http, 'post') as m_post, \
+             mock.patch.object(ms.SupabaseStorage._http, 'get') as m_get, \
+             mock.patch.object(ms.SupabaseStorage._http, 'delete') as m_del:
             m_post.side_effect = [
                 mock.Mock(status_code=200, json=lambda: {'url': f'/object/upload/sign/wnl-media/{media.storage_key}?token=up'}),
                 mock.Mock(status_code=200, json=lambda: {'signedURL': f'/object/sign/wnl-media/{media.storage_key}?token=rd'}),
+                mock.Mock(status_code=200, json=lambda: [{'error': None, 'path': media.storage_key, 'signedURL': f'/object/sign/wnl-media/{media.storage_key}?token=batch'}]),
             ]
             m_get.return_value = mock.Mock(status_code=200, json=lambda: {'size': 12345})
             m_del.return_value = mock.Mock(status_code=200)
@@ -270,6 +273,10 @@ class SupabaseStorageTests(TestCase):
             storage = ms.get_storage()
             target = storage.upload_target(media)
             read = storage.read_url(media)
+            # Second read hits cache without another HTTP call.
+            self.assertEqual(storage.read_url(media), read)
+            cache.clear()
+            batched = storage.prefetch_read_urls([media])
             size = storage.stored_size(media)
             storage.delete(media)
 
@@ -277,6 +284,7 @@ class SupabaseStorageTests(TestCase):
         self.assertEqual(target['method'], 'PUT')
         self.assertEqual(target['headers'], {'Content-Type': 'image/jpeg'})
         self.assertEqual(read, f'https://proj.supabase.co/storage/v1/object/sign/wnl-media/{media.storage_key}?token=rd')
+        self.assertEqual(batched[str(media.id)], f'https://proj.supabase.co/storage/v1/object/sign/wnl-media/{media.storage_key}?token=batch')
         self.assertEqual(size, 12345)
         m_del.assert_called_once()
 

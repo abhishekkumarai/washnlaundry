@@ -18,8 +18,10 @@ import uuid
 import requests
 from django.conf import settings
 from django.core import signing
+from django.core.cache import cache
 
 logger = logging.getLogger(__name__)
+_READ_CACHE_TTL = max(60, 3600 - 900)
 
 # content type -> file extension. HEIC is deliberately absent: Flutter web cannot
 # decode it, and iOS Safari converts photos to JPEG on pick.
@@ -170,6 +172,7 @@ class SupabaseStorage:
     """Supabase Storage via its REST signed-URL API (direct browser PUT & GET)."""
 
     name = 'supabase'
+    _http = requests.Session()
 
     def __init__(self):
         self.base_url = os.environ['SUPABASE_URL'].rstrip('/')
@@ -189,8 +192,12 @@ class SupabaseStorage:
             path = '/' + path
         return f'{self.base_url}/storage/v1{path}'
 
+    @staticmethod
+    def _cache_key(media):
+        return f'sb_media_url:{media.id}'
+
     def upload_target(self, media, request=None):
-        resp = requests.post(
+        resp = self._http.post(
             f'{self.base_url}/storage/v1/object/upload/sign/{self.bucket}/{media.storage_key}',
             headers=self._headers(),
             json={},
@@ -200,9 +207,55 @@ class SupabaseStorage:
         url = self._full_storage_url(resp.json()['url'])
         return {'url': url, 'method': 'PUT', 'headers': {'Content-Type': media.content_type}}
 
-    def read_url(self, media, request=None):
+    def prefetch_read_urls(self, media_list):
+        """Batch-sign uncached READY media items in a single Supabase Storage request."""
+        if not media_list:
+            return {}
+        keys = {self._cache_key(m): m for m in media_list}
+        cached = cache.get_many(list(keys.keys()))
+        urls = {}
+        missing = []
+        for ckey, m in keys.items():
+            if ckey in cached:
+                urls[str(m.id)] = cached[ckey]
+            else:
+                missing.append(m)
+        if not missing:
+            return urls
         try:
-            resp = requests.post(
+            resp = self._http.post(
+                f'{self.base_url}/storage/v1/object/sign/{self.bucket}',
+                headers=self._headers(),
+                json={'expiresIn': READ_TTL_SECONDS, 'paths': [m.storage_key for m in missing]},
+                timeout=20,
+            )
+            if resp.status_code != 200:
+                logger.warning('Supabase batch sign failed: %s %s', resp.status_code, resp.text[:200])
+                return urls
+            by_path = {
+                item.get('path'): self._full_storage_url(item['signedURL'])
+                for item in resp.json()
+                if item.get('signedURL') and not item.get('error')
+            }
+            to_cache = {}
+            for m in missing:
+                url = by_path.get(m.storage_key)
+                if url:
+                    urls[str(m.id)] = url
+                    to_cache[self._cache_key(m)] = url
+            if to_cache:
+                cache.set_many(to_cache, _READ_CACHE_TTL)
+        except Exception:
+            logger.exception('Supabase batch sign error')
+        return urls
+
+    def read_url(self, media, request=None):
+        ckey = self._cache_key(media)
+        cached = cache.get(ckey)
+        if cached:
+            return cached
+        try:
+            resp = self._http.post(
                 f'{self.base_url}/storage/v1/object/sign/{self.bucket}/{media.storage_key}',
                 headers=self._headers(),
                 json={'expiresIn': READ_TTL_SECONDS},
@@ -212,14 +265,16 @@ class SupabaseStorage:
                 logger.warning('Supabase sign read failed for %s: %s %s',
                                media.storage_key, resp.status_code, resp.text[:200])
                 return None
-            return self._full_storage_url(resp.json()['signedURL'])
+            url = self._full_storage_url(resp.json()['signedURL'])
+            cache.set(ckey, url, _READ_CACHE_TTL)
+            return url
         except Exception:
             logger.exception('Supabase sign read error for %s', media.storage_key)
             return None
 
     def stored_size(self, media):
         try:
-            resp = requests.get(
+            resp = self._http.get(
                 f'{self.base_url}/storage/v1/object/info/authenticated/{self.bucket}/{media.storage_key}',
                 headers=self._headers(),
                 timeout=15,
@@ -235,8 +290,9 @@ class SupabaseStorage:
             return None
 
     def delete(self, media):
+        cache.delete(self._cache_key(media))
         try:
-            requests.delete(
+            self._http.delete(
                 f'{self.base_url}/storage/v1/object/{self.bucket}',
                 headers=self._headers(),
                 json={'prefixes': [media.storage_key]},
