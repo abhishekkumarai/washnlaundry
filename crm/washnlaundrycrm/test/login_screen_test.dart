@@ -1,10 +1,29 @@
+import 'dart:async';
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:washnlaundrycrm/providers/auth_provider.dart';
 import 'package:washnlaundrycrm/screens/login_screen.dart';
 import 'support_offline_http.dart';
+
+Future<void> waitForInit(AuthProvider auth) {
+  if (!auth.initializing) return Future.value();
+  final done = Completer<void>();
+  void listener() {
+    if (!auth.initializing && !done.isCompleted) {
+      auth.removeListener(listener);
+      done.complete();
+    }
+  }
+
+  auth.addListener(listener);
+  return done.future;
+}
 
 Widget host(AuthProvider auth, Widget child) => ChangeNotifierProvider.value(
       value: auth,
@@ -56,13 +75,89 @@ void main() {
       expect(auth.userName, 'Demo Owner');
       expect(auth.error, isNull);
 
-      // A fresh instance picks up the persisted session on its own
-      // `_init()`, the same as a page reload — this is the mechanism
-      // CLAUDE.md's Authentication section describes.
-      final restored = AuthProvider();
-      await Future<void>.delayed(Duration.zero);
+      // A fresh instance picks up the persisted session and verifies its
+      // demo token against /api/me/ on `_init()`, the same as a page reload.
+      final calls = <String>[];
+      late AuthProvider restored;
+      await withFakeDemoServer(() async {
+        restored = AuthProvider();
+        await waitForInit(restored);
+      }, calls: calls);
+      expect(calls.any((c) => c.endsWith('/me/')), isTrue);
       expect(restored.isSignedIn, isTrue);
+      expect(restored.isDemo, isTrue);
+      expect(restored.role, 'owner');
       expect(restored.userEmail, 'demo@washnlaundry.com');
+    });
+
+    test('expired Demo Mode session signs out on restore when /api/me/ returns 401',
+        () async {
+      SharedPreferences.setMockInitialValues({
+        'is_signed_in': true,
+        'is_demo': true,
+        'app_token': 'demo.expired',
+        'demo_shop': 'demo-dead',
+        'active_tenant_id': 'demo-dead',
+        'user_email': 'demo@washnlaundry.com',
+        'user_name': 'Demo Owner',
+      });
+
+      final calls = <String>[];
+      late AuthProvider restored;
+      await http.runWithClient(
+        () async {
+          restored = AuthProvider();
+          await waitForInit(restored);
+        },
+        () => MockClient((request) async {
+          calls.add(request.url.path);
+          if (request.url.path.endsWith('/me/')) {
+            return http.Response(
+              jsonEncode({'detail': 'Invalid or expired Google sign-in.'}),
+              401,
+            );
+          }
+          return http.Response(jsonEncode({'ok': true}), 200);
+        }),
+      );
+
+      expect(calls.any((c) => c.endsWith('/me/')), isTrue);
+      expect(restored.isSignedIn, isFalse);
+      expect(restored.isDemo, isFalse);
+      expect(restored.role, isNull);
+      expect(restored.demoShopSlug, isNull);
+      expect(restored.error, 'Your session expired. Please sign in again.');
+
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getBool('is_signed_in'), isNull);
+      expect(prefs.getBool('is_demo'), isNull);
+      expect(prefs.getString('app_token'), isNull);
+      expect(prefs.getString('demo_shop'), isNull);
+      expect(prefs.getString('active_tenant_id'), isNull);
+    });
+
+    test('network error during Demo Mode restore keeps session and leaves role null',
+        () async {
+      SharedPreferences.setMockInitialValues({
+        'is_signed_in': true,
+        'is_demo': true,
+        'app_token': 'demo.valid',
+        'demo_shop': 'demo-abc',
+        'active_tenant_id': 'demo-abc',
+        'user_email': 'demo@washnlaundry.com',
+        'user_name': 'Demo Owner',
+      });
+
+      late AuthProvider restored;
+      await withOfflineHttp(() async {
+        restored = AuthProvider();
+        await waitForInit(restored);
+      });
+
+      expect(restored.isSignedIn, isTrue);
+      expect(restored.isDemo, isTrue);
+      expect(restored.role, isNull);
+      expect(restored.roleError, isNotNull);
     });
 
     test('signOut clears both the in-memory and persisted session', () async {

@@ -12,11 +12,12 @@ from django.utils import timezone
 from django.utils.dateparse import parse_date
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST, require_http_methods
-from django.db import transaction
+from django.db import connection, transaction
 from rest_framework import viewsets
 from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.permissions import AllowAny
 from rest_framework.throttling import SimpleRateThrottle
-from rest_framework.decorators import api_view, action, permission_classes, parser_classes
+from rest_framework.decorators import api_view, action, authentication_classes, permission_classes, parser_classes
 from rest_framework.parsers import MultiPartParser
 from rest_framework.renderers import BaseRenderer, JSONRenderer
 from rest_framework.response import Response
@@ -1450,6 +1451,24 @@ class TimeSlotViewSet(viewsets.ModelViewSet):
 
 def _choices(enum):
     return [{'value': value, 'label': label} for value, label in enum.choices]
+
+
+def _ping_database():
+    with connection.cursor() as cursor:
+        cursor.execute('SELECT 1')
+        cursor.fetchone()
+
+
+@api_view(['GET'])
+@authentication_classes([])
+@permission_classes([AllowAny])
+def health(request):
+    """GET /api/health/ - tenantless liveness and database ping check."""
+    try:
+        _ping_database()
+    except Exception:
+        return Response({'status': 'error', 'database': 'unavailable'}, status=503)
+    return Response({'status': 'ok', 'database': 'ok'})
 
 
 @api_view(['GET'])

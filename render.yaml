@@ -11,7 +11,8 @@ services:
     branch: develop
     rootDir: crm/backend
     buildCommand: pip install -r requirements.txt && python manage.py collectstatic --noinput
-    startCommand: python manage.py migrate --noinput && python seed_db.py && gunicorn laundry_backend.wsgi:application --bind 0.0.0.0:$PORT --timeout 120
+    startCommand: python manage.py migrate --noinput && gunicorn laundry_backend.wsgi:application --bind 0.0.0.0:$PORT --timeout 120
+    healthCheckPath: /api/health/
     autoDeployTrigger: commit
     envVars:
       - key: DEBUG
@@ -29,8 +30,8 @@ services:
       # Each new account sets up (and only sees) its own shop, no approval.
       - key: SELF_SERVICE_SHOPS
         value: "True"
-      # DJANGO_DATABASE_URL unset => ephemeral SQLite, reseeded on every start.
-      # To use Postgres instead, set it to a Neon dev branch (never prod).
+      # DJANGO_DATABASE_URL unset => ephemeral SQLite (seed manually via `python seed_db.py`).
+      # To persist data, set it to a Neon dev branch (never prod).
       - key: DJANGO_DATABASE_URL
         sync: false
       - key: GOOGLE_CLIENT_ID
