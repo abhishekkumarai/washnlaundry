@@ -7,6 +7,7 @@ from django.conf import settings
 from django.core.cache import cache
 
 from django.db.models import ProtectedError, Sum, Count, Q
+from django.db.models.functions import TruncMonth
 from django.http import HttpResponse, JsonResponse, StreamingHttpResponse
 from django.utils import timezone
 from django.utils.dateparse import parse_date
@@ -1357,21 +1358,26 @@ def reports(request):
     orders = Order.objects.filter(created_at__date__gte=start, created_at__date__lte=end)
     expenses_qs = Expense.objects.filter(date__date__gte=start, date__date__lte=end)
 
-    revenue = orders.aggregate(s=Sum('total_amount'))['s'] or 0.0
-    collected = orders.aggregate(s=Sum('paid_amount'))['s'] or 0.0
+    order_totals = orders.aggregate(
+        revenue=Sum('total_amount'),
+        collected=Sum('paid_amount'),
+        order_count=Count('id'),
+    )
+    revenue = order_totals['revenue'] or 0.0
+    collected = order_totals['collected'] or 0.0
+    order_count = order_totals['order_count'] or 0
     expenses = expenses_qs.aggregate(s=Sum('amount'))['s'] or 0.0
-    order_count = orders.count()
 
     # The immediately preceding window of equal length — which is what
     # "▲ 12% vs last month" on the cards has always claimed to be.
     span = (end - start).days + 1
     prev_end = start - timedelta(days=1)
     prev_start = prev_end - timedelta(days=span - 1)
-    prev_orders = Order.objects.filter(
+    prev_totals = Order.objects.filter(
         created_at__date__gte=prev_start, created_at__date__lte=prev_end
-    )
-    prev_revenue = prev_orders.aggregate(s=Sum('total_amount'))['s'] or 0.0
-    prev_collected = prev_orders.aggregate(s=Sum('paid_amount'))['s'] or 0.0
+    ).aggregate(revenue=Sum('total_amount'), collected=Sum('paid_amount'))
+    prev_revenue = prev_totals['revenue'] or 0.0
+    prev_collected = prev_totals['collected'] or 0.0
     prev_expenses = Expense.objects.filter(
         date__date__gte=prev_start, date__date__lte=prev_end
     ).aggregate(s=Sum('amount'))['s'] or 0.0
@@ -1387,23 +1393,40 @@ def reports(request):
     # ── Revenue vs expenses, last 8 months ────────────────────────────────────
     # Anchored on the range's end month so a custom range shows the months it
     # actually covers rather than always the last eight from today.
-    monthly_series = []
     anchor = end.replace(day=1)
-    for offset in range(7, -1, -1):
-        month_start = anchor
-        for _ in range(offset):
-            month_start = (month_start - timedelta(days=1)).replace(day=1)
-        month_end = (month_start + timedelta(days=32)).replace(day=1)
-        monthly_series.append({
+    month_starts = []
+    cur_m = anchor
+    for _ in range(8):
+        month_starts.append(cur_m)
+        cur_m = (cur_m - timedelta(days=1)).replace(day=1)
+    month_starts.reverse()
+    series_start = month_starts[0]
+    series_end = (anchor + timedelta(days=32)).replace(day=1)
+
+    def _month_date(val):
+        return val.date() if hasattr(val, 'date') else val
+
+    rev_by_month = {
+        _month_date(r['m']): (r['s'] or 0.0)
+        for r in Order.objects.filter(
+            created_at__date__gte=series_start, created_at__date__lt=series_end
+        ).annotate(m=TruncMonth('created_at')).values('m').annotate(s=Sum('total_amount'))
+    }
+    exp_by_month = {
+        _month_date(r['m']): (r['s'] or 0.0)
+        for r in Expense.objects.filter(
+            date__date__gte=series_start, date__date__lt=series_end
+        ).annotate(m=TruncMonth('date')).values('m').annotate(s=Sum('amount'))
+    }
+    monthly_series = [
+        {
             'month': month_start.isoformat(),
             'label': month_start.strftime('%b'),
-            'revenue': Order.objects.filter(
-                created_at__date__gte=month_start, created_at__date__lt=month_end
-            ).aggregate(s=Sum('total_amount'))['s'] or 0.0,
-            'expenses': Expense.objects.filter(
-                date__date__gte=month_start, date__date__lt=month_end
-            ).aggregate(s=Sum('amount'))['s'] or 0.0,
-        })
+            'revenue': rev_by_month.get(month_start, 0.0),
+            'expenses': exp_by_month.get(month_start, 0.0),
+        }
+        for month_start in month_starts
+    ]
 
     def breakdown(field, choices):
         counts = {
