@@ -56,7 +56,7 @@ jobs:
       - run: flutter pub get
       - run: >
           flutter build web --release
-          --dart-define=API_BASE_URL=${{ github.ref_name == 'main' && 'https://washnlaundry-backend.onrender.com/api' || 'https://washnlaundry-backend-dev.onrender.com/api' }}
+          --dart-define=API_BASE_URL=${{ github.ref_name == 'main' && 'https://washnlaundry-backend-p7f2.onrender.com/api' || 'https://washnlaundry-backend-dev-2lki.onrender.com/api' }}
           --dart-define=GOOGLE_CLIENT_ID=${{ vars.GOOGLE_CLIENT_ID }}
       - uses: actions/setup-node@v4
         with:
