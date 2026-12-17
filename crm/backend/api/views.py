@@ -1,5 +1,6 @@
 import hmac
 import json
+import math
 import re
 from datetime import timedelta
 
@@ -837,7 +838,7 @@ class OrderViewSet(viewsets.ModelViewSet):
             amount = float(request.data.get('amount', 0))
         except (TypeError, ValueError):
             return Response({'detail': 'amount must be a number.'}, status=400)
-        if amount <= 0:
+        if not math.isfinite(amount) or amount <= 0:
             return Response({'detail': 'amount must be greater than zero.'}, status=400)
 
         method = (request.data.get('payment_method') or '').upper()
@@ -847,7 +848,11 @@ class OrderViewSet(viewsets.ModelViewSet):
                 status=400,
             )
 
+        paid_before = order.paid_amount
         order.paid_amount = min(order.paid_amount + amount, order.total_amount)
+        # Only what this order still owed is applied; any extra is not money
+        # the customer paid against their other orders.
+        applied = max(order.paid_amount - paid_before, 0.0)
         order.due_amount = max(order.total_amount - order.paid_amount, 0.0)
         if method:
             order.payment_method = method
@@ -861,13 +866,13 @@ class OrderViewSet(viewsets.ModelViewSet):
         order.audit_log.create(
             title='Payment Collected',
             detail=(
-                f'₹{amount:.0f} via {order.get_payment_method_display()} — '
+                f'₹{applied:.0f} via {order.get_payment_method_display()} — '
                 f'now {order.get_payment_status_display()}'
             ),
         )
 
         if order.customer:
-            order.customer.due_amount = max(order.customer.due_amount - amount, 0.0)
+            order.customer.due_amount = max(order.customer.due_amount - applied, 0.0)
             order.customer.save()
 
         return Response(self.get_serializer(order).data)
@@ -1792,6 +1797,8 @@ def create_lead(request):
         body = json.loads(request.body or b'{}')
     except json.JSONDecodeError:
         return JsonResponse({'detail': 'Invalid JSON body.'}, status=400)
+    if not isinstance(body, dict):
+        return JsonResponse({'detail': 'Invalid JSON body.'}, status=400)
     return _save_and_email_lead(body, 'chat')
 
 
@@ -1829,6 +1836,8 @@ def public_lead(request):
     try:
         body = json.loads(request.body or b'{}')
     except json.JSONDecodeError:
+        return _with_cors(JsonResponse({'detail': 'Invalid JSON body.'}, status=400), origin)
+    if not isinstance(body, dict):
         return _with_cors(JsonResponse({'detail': 'Invalid JSON body.'}, status=400), origin)
 
     if str(body.get('website') or '').strip():

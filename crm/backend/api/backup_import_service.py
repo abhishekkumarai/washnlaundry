@@ -190,11 +190,20 @@ def _import_payroll(rec, shop):
     if model.objects.filter(shop=shop, staff=staff, month=month, amount=amount,
                             paid_on=paid_on).exists():
         return 'skipped'
+    extra = {}
+    if model is SalaryPayment:
+        # Saving a payout writes its own "Salary — …" expense. If Expenses were
+        # imported first that expense is already here: reuse it, don't add a twin.
+        extra['expense'] = Expense.objects.filter(
+            shop=shop, category=ExpenseCategory.SALARY, amount=amount, date=paid_on,
+            title=f'Salary — {staff.name} ({month:%b %Y})', salary_payment__isnull=True,
+        ).first()
     model.objects.create(
         shop=shop, staff=staff, month=month, amount=amount, paid_on=paid_on,
         method=_choice(_s(rec, 'method', 'payment_method'), PaymentMethod.choices,
                        'payment method', PaymentMethod.CASH),
         note=_s(rec, 'note', 'notes'),
+        **extra,
     )
     return 'created'
 

@@ -1,8 +1,15 @@
 """Unit and integration tests for Database Backup and Refresh commands (KAN-140)."""
+import os
 import shutil
+import sqlite3
 import tempfile
+from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
 from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.test import TestCase, override_settings
 
 from api.models import Shop, Order
@@ -22,20 +29,69 @@ class DatabaseBackupRefreshTests(TestCase):
     def tearDown(self):
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
+    def _file_db(self):
+        """Point both commands at a scratch SQLite file holding one order.
+
+        The real use is a file DB; the in-memory test DB cannot be restored into
+        while TestCase holds its transaction open (sqlite's backup waits forever).
+        """
+        db = Path(self.temp_dir) / 'db.sqlite3'
+        with sqlite3.connect(db) as conn:
+            conn.execute('CREATE TABLE orders (number TEXT)')
+            conn.execute("INSERT INTO orders VALUES ('BACK-00001')")
+        fake = SimpleNamespace(BASE_DIR=Path(self.temp_dir),
+                               DATABASES={'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': str(db)}})
+        for module in ('backup_local_db', 'refresh_local_db'):
+            patcher = mock.patch(f'api.management.commands.{module}.settings', fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return db
+
+    @staticmethod
+    def _numbers(db):
+        with sqlite3.connect(db) as conn:
+            return [r[0] for r in conn.execute('SELECT number FROM orders')]
+
     def test_backup_and_refresh_workflow(self):
-        """backup_local_db creates a backup file and refresh_local_db restores from it."""
-        # 1. Run backup
-        call_command('backup_local_db', output_dir=self.temp_dir, retention_days=1)
-        backup_files = list(Path(self.temp_dir).glob('backup_*'))
-        self.assertEqual(len(backup_files), 1)
-        backup_file = backup_files[0]
-        self.assertGreater(backup_file.stat().st_size, 0)
+        """backup_local_db copies the database; refresh_local_db restores it, keeping a safety copy."""
+        db = self._file_db()
+        out = Path(self.temp_dir) / 'backups'
+        call_command('backup_local_db', output_dir=str(out), retention_days=1, stdout=StringIO())
+        backups = list(out.glob('backup_sqlite_*.db'))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(self._numbers(backups[0]), ['BACK-00001'])
 
-        # 2. Run refresh specifying the backup file
-        call_command('refresh_local_db', backup_file=str(backup_file))
+        with sqlite3.connect(db) as conn:  # data lost after the backup
+            conn.execute('DELETE FROM orders')
+        call_command('refresh_local_db', backup_dir=str(out), stdout=StringIO())  # latest backup
+        self.assertEqual(self._numbers(db), ['BACK-00001'])
+        self.assertEqual(self._numbers(db.with_name('db.sqlite3.pre_refresh')), [])
 
-        # Check data is intact
-        self.assertTrue(Order.objects.filter(order_number='BACK-00001').exists())
+    def test_backup_prunes_files_older_than_the_retention(self):
+        self._file_db()
+        out = Path(self.temp_dir) / 'backups'
+        out.mkdir()
+        old = out / 'backup_sqlite_20200101_000000.db'
+        old.write_bytes(b'x')
+        os.utime(old, (0, 0))
+        keep = out / 'notes.txt'  # not a backup: never touched
+        keep.write_text('x')
+        os.utime(keep, (0, 0))
+        call_command('backup_local_db', output_dir=str(out), retention_days=7, stdout=StringIO())
+        self.assertFalse(old.exists())
+        self.assertTrue(keep.exists())
+        self.assertEqual(len(list(out.glob('backup_sqlite_*.db'))), 1)
+
+    def test_refresh_errors_without_a_backup(self):
+        self._file_db()
+        empty = Path(self.temp_dir) / 'empty'
+        with self.assertRaisesMessage(CommandError, 'Backup directory does not exist'):
+            call_command('refresh_local_db', backup_dir=str(empty))
+        empty.mkdir()
+        with self.assertRaisesMessage(CommandError, 'No backups found'):
+            call_command('refresh_local_db', backup_dir=str(empty))
+        with self.assertRaisesMessage(CommandError, 'Backup file does not exist'):
+            call_command('refresh_local_db', backup_file=str(empty / 'nope.db'))
 
     def test_export_backup_endpoints(self):
         """Test API endpoints for full backup and section exports."""

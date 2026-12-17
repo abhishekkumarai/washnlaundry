@@ -160,6 +160,52 @@ class TenantSecurityTests(TestCase):
         roles = dict(ShopMembership.objects.filter(shop=self.a).values_list('user__username', 'role'))
         self.assertEqual(roles, {'owner-a@x.com': ShopRole.STAFF, 'mgr@x.com': ShopRole.OWNER})
 
+    def test_transfer_needs_an_active_member_and_an_owner(self):
+        outsider = User.objects.create_user('out@x.com', 'out@x.com', 'pw')
+        gone = User.objects.create_user('gone@x.com', 'gone@x.com', 'pw')
+        ShopMembership.objects.create(user=gone, shop=self.a, role=ShopRole.STAFF, is_active=False)
+        url = f'/api/shops/{self.a.id}/transfer-ownership/'
+        for email in ('out@x.com', 'gone@x.com', ''):
+            with self.subTest(email=email):
+                res = self.client.post(url, {'email': email}, format='json',
+                                       HTTP_X_TENANT_ID='alpha', **self.as_('owner-a@x.com'))
+                self.assertEqual(res.status_code, 400)
+        staff = User.objects.create_user('sam@x.com', 'sam@x.com', 'pw')
+        ShopMembership.objects.create(user=staff, shop=self.a, role=ShopRole.STAFF)
+        res = self.client.post(url, {'email': 'sam@x.com'}, format='json',
+                               HTTP_X_TENANT_ID='alpha', **self.as_('sam@x.com'))
+        self.assertIn(res.status_code, (403, 404))
+        self.assertEqual(ShopMembership.objects.get(user=staff).role, ShopRole.STAFF)
+        self.assertFalse(outsider.shop_memberships.exists())
+
+    def test_members_list_is_for_the_owner_only(self):
+        staff = User.objects.create_user('sam@x.com', 'sam@x.com', 'pw')
+        ShopMembership.objects.create(user=staff, shop=self.a, role=ShopRole.STAFF)
+        url = f'/api/shops/{self.a.id}/members/'
+        res = self.client.get(url, HTTP_X_TENANT_ID='alpha', **self.as_('owner-a@x.com'))
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual({(m['email'], m['role']) for m in res.data},
+                         {('owner-a@x.com', ShopRole.OWNER), ('sam@x.com', ShopRole.STAFF)})
+        res = self.client.get(url, HTTP_X_TENANT_ID='alpha', **self.as_('sam@x.com'))
+        self.assertIn(res.status_code, (403, 404))
+        # Another shop's owner cannot list this shop's people.
+        res = self.client.get(url, HTTP_X_TENANT_ID='beta', **self.as_('owner-b@x.com'))
+        self.assertIn(res.status_code, (403, 404))
+
+    def test_set_default_shop(self):
+        ShopMembership.objects.create(user=self.owner_a, shop=self.b, role=ShopRole.STAFF)
+        res = self.client.post(f'/api/shops/{self.b.id}/set-default/', HTTP_X_TENANT_ID='beta',
+                               **self.as_('owner-a@x.com'))
+        self.assertEqual(res.status_code, 200)
+        defaults = dict(self.owner_a.shop_memberships.values_list('shop__slug', 'is_default'))
+        self.assertEqual(defaults, {'alpha': False, 'beta': True})
+
+    def test_set_default_refuses_a_shop_you_are_not_in(self):
+        res = self.client.post(f'/api/shops/{self.b.id}/set-default/', HTTP_X_TENANT_ID='beta',
+                               **self.as_('owner-a@x.com'))
+        self.assertIn(res.status_code, (403, 404))
+        self.assertTrue(self.owner_a.shop_memberships.get(shop=self.a).is_default)
+
 
 class OrderNumberUniquenessTests(TestCase):
     """Order numbers must not collide across shops, even for look-alike names."""

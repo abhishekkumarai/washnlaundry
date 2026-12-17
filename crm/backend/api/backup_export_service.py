@@ -46,6 +46,9 @@ def _tenant_filter(qs, request=None):
 def _format_dt(val):
     if val is None:
         return ''
+    if isinstance(val, datetime) and timezone.is_aware(val):
+        # Shop-local time, which is how the import reads it back (and what the owner expects to see).
+        val = timezone.localtime(val)
     if isinstance(val, (datetime, date)):
         return val.strftime('%Y-%m-%d %H:%M:%S') if isinstance(val, datetime) else val.strftime('%Y-%m-%d')
     if isinstance(val, time):
