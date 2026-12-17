@@ -5,17 +5,21 @@ ephemeral, so the Postgres database is the only durable place the backend has
 without extra services. Files go up through the API, so the caps below are kept
 small to bound memory on a small Render instance and growth of the database.
 
-Optional: Cloudflare R2 (S3-compatible), selected when all of R2_ACCOUNT_ID,
-R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY and R2_MEDIA_BUCKET are set. The browser
-then uploads straight to a presigned URL, bypassing Django and the Cloudflare
-proxy Worker, and the larger caps apply. The bucket needs a CORS rule allowing
-PUT/GET/HEAD from the app origins (see crm/CLAUDE.md).
+Optional: Cloudflare R2 (S3-compatible) or Supabase Storage, selected via env vars:
+- R2: R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_MEDIA_BUCKET
+- Supabase Storage: SUPABASE_URL, SUPABASE_SERVICE_KEY, SUPABASE_STORAGE_BUCKET
+When either is active, the browser uploads straight to a presigned URL, bypassing
+Django and the proxy Worker, and the larger caps apply.
 """
+import logging
 import os
 import uuid
 
+import requests
 from django.conf import settings
 from django.core import signing
+
+logger = logging.getLogger(__name__)
 
 # content type -> file extension. HEIC is deliberately absent: Flutter web cannot
 # decode it, and iOS Safari converts photos to JPEG on pick.
@@ -41,9 +45,9 @@ _READ_TOKEN_SALT = 'order-media-read'
 
 
 def max_bytes_for(kind):
-    on_r2 = r2_configured()
-    default_mb = (_R2_VIDEO_MB if on_r2 else _DB_VIDEO_MB) if kind == 'VIDEO' else \
-        (_R2_IMAGE_MB if on_r2 else _DB_IMAGE_MB)
+    on_object_store = r2_configured() or supabase_configured()
+    default_mb = (_R2_VIDEO_MB if on_object_store else _DB_VIDEO_MB) if kind == 'VIDEO' else \
+        (_R2_IMAGE_MB if on_object_store else _DB_IMAGE_MB)
     env = os.environ.get('MEDIA_MAX_VIDEO_MB' if kind == 'VIDEO' else 'MEDIA_MAX_IMAGE_MB')
     return int(env or default_mb) * MB
 
@@ -56,6 +60,11 @@ def new_storage_key(shop_id, content_type):
 def r2_configured():
     return all(os.environ.get(k) for k in (
         'R2_ACCOUNT_ID', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY', 'R2_MEDIA_BUCKET'))
+
+
+def supabase_configured():
+    return all(os.environ.get(k) for k in (
+        'SUPABASE_URL', 'SUPABASE_SERVICE_KEY', 'SUPABASE_STORAGE_BUCKET'))
 
 
 class R2Storage:
@@ -157,5 +166,89 @@ class DatabaseStorage:
         OrderMediaBlob.objects.filter(pk=media.pk).delete()
 
 
+class SupabaseStorage:
+    """Supabase Storage via its REST signed-URL API (direct browser PUT & GET)."""
+
+    name = 'supabase'
+
+    def __init__(self):
+        self.base_url = os.environ['SUPABASE_URL'].rstrip('/')
+        self.service_key = os.environ['SUPABASE_SERVICE_KEY']
+        self.bucket = os.environ['SUPABASE_STORAGE_BUCKET']
+
+    def _headers(self):
+        return {
+            'apikey': self.service_key,
+            'Authorization': f'Bearer {self.service_key}',
+        }
+
+    def _full_storage_url(self, path):
+        if path.startswith('http'):
+            return path
+        if not path.startswith('/'):
+            path = '/' + path
+        return f'{self.base_url}/storage/v1{path}'
+
+    def upload_target(self, media, request=None):
+        resp = requests.post(
+            f'{self.base_url}/storage/v1/object/upload/sign/{self.bucket}/{media.storage_key}',
+            headers=self._headers(),
+            json={},
+            timeout=15,
+        )
+        resp.raise_for_status()
+        url = self._full_storage_url(resp.json()['url'])
+        return {'url': url, 'method': 'PUT', 'headers': {'Content-Type': media.content_type}}
+
+    def read_url(self, media, request=None):
+        try:
+            resp = requests.post(
+                f'{self.base_url}/storage/v1/object/sign/{self.bucket}/{media.storage_key}',
+                headers=self._headers(),
+                json={'expiresIn': READ_TTL_SECONDS},
+                timeout=15,
+            )
+            if resp.status_code != 200:
+                logger.warning('Supabase sign read failed for %s: %s %s',
+                               media.storage_key, resp.status_code, resp.text[:200])
+                return None
+            return self._full_storage_url(resp.json()['signedURL'])
+        except Exception:
+            logger.exception('Supabase sign read error for %s', media.storage_key)
+            return None
+
+    def stored_size(self, media):
+        try:
+            resp = requests.get(
+                f'{self.base_url}/storage/v1/object/info/authenticated/{self.bucket}/{media.storage_key}',
+                headers=self._headers(),
+                timeout=15,
+            )
+            if resp.status_code != 200:
+                return None
+            data = resp.json()
+            size = data.get('size')
+            if size is None:
+                size = (data.get('metadata') or {}).get('size')
+            return int(size) if size is not None else None
+        except Exception:
+            return None
+
+    def delete(self, media):
+        try:
+            requests.delete(
+                f'{self.base_url}/storage/v1/object/{self.bucket}',
+                headers=self._headers(),
+                json={'prefixes': [media.storage_key]},
+                timeout=15,
+            )
+        except Exception:
+            pass
+
+
 def get_storage():
-    return R2Storage() if r2_configured() else DatabaseStorage()
+    if r2_configured():
+        return R2Storage()
+    if supabase_configured():
+        return SupabaseStorage()
+    return DatabaseStorage()
