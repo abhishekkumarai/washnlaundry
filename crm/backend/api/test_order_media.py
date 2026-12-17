@@ -238,6 +238,49 @@ class R2StorageTests(TestCase):
         self.assertIn('X-Amz-Expires=3600', read)
 
 
+class SupabaseStorageTests(TestCase):
+    ENV = {
+        'SUPABASE_URL': 'https://proj.supabase.co',
+        'SUPABASE_SERVICE_KEY': 'svc-secret',
+        'SUPABASE_STORAGE_BUCKET': 'wnl-media',
+    }
+
+    def test_supabase_storage_selected_when_configured(self):
+        with mock.patch.dict('os.environ', self.ENV):
+            self.assertEqual(ms.get_storage().name, 'supabase')
+            self.assertEqual(ms.max_bytes_for('IMAGE'), 10 * ms.MB)
+        with mock.patch.dict('os.environ', {**self.ENV, 'SUPABASE_STORAGE_BUCKET': ''}):
+            self.assertEqual(ms.get_storage().name, 'database')
+
+    def test_upload_read_size_and_delete(self):
+        shop = Shop.objects.create(name='SB Shop', slug='sb-shop')
+        media = OrderMedia(id='22222222-2222-2222-2222-222222222222', shop=shop, kind='IMAGE',
+                           content_type='image/jpeg', storage_key=f'orders/{shop.id}/pic.jpg')
+        with mock.patch.dict('os.environ', self.ENV), \
+             mock.patch('api.media_storage.requests.post') as m_post, \
+             mock.patch('api.media_storage.requests.get') as m_get, \
+             mock.patch('api.media_storage.requests.delete') as m_del:
+            m_post.side_effect = [
+                mock.Mock(status_code=200, json=lambda: {'url': f'/object/upload/sign/wnl-media/{media.storage_key}?token=up'}),
+                mock.Mock(status_code=200, json=lambda: {'signedURL': f'/object/sign/wnl-media/{media.storage_key}?token=rd'}),
+            ]
+            m_get.return_value = mock.Mock(status_code=200, json=lambda: {'size': 12345})
+            m_del.return_value = mock.Mock(status_code=200)
+
+            storage = ms.get_storage()
+            target = storage.upload_target(media)
+            read = storage.read_url(media)
+            size = storage.stored_size(media)
+            storage.delete(media)
+
+        self.assertEqual(target['url'], f'https://proj.supabase.co/storage/v1/object/upload/sign/wnl-media/{media.storage_key}?token=up')
+        self.assertEqual(target['method'], 'PUT')
+        self.assertEqual(target['headers'], {'Content-Type': 'image/jpeg'})
+        self.assertEqual(read, f'https://proj.supabase.co/storage/v1/object/sign/wnl-media/{media.storage_key}?token=rd')
+        self.assertEqual(size, 12345)
+        m_del.assert_called_once()
+
+
 class SeedOrderMediaTests(TestCase):
     """The demo-data command and its committed sample files."""
 
