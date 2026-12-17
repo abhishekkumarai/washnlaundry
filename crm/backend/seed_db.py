@@ -303,48 +303,59 @@ def seed_stress_catalog(shop):
 
 def seed_shop(cfg):
     print(f"\n=== Seeding shop: {cfg['shop']['name']} ===")
-    shop = Shop.objects.create(currency_symbol='₹', locale='en_IN', **cfg['shop'])
-    # Creating a shop auto-seeds default catalogue/credit categories; replace them.
-    GarmentItem.objects.filter(shop=shop).delete()
-    GarmentCategory.objects.filter(shop=shop).delete()
+    shop = Shop(currency_symbol='₹', locale='en_IN', **cfg['shop'])
+    shop._skip_default_services = True
+    shop.save()
     CreditCategory.objects.filter(shop=shop).delete()
     n_orders = cfg['orders']
     price_mult = cfg['price_mult']
 
     print('Seeding Categories & Items...')
-    categories = {}
-    total_items = 0
-    for order_index, (cat_name, icon, items) in enumerate(CATALOGUE, start=1):
-        category = GarmentCategory.objects.create(
+    cat_objs = GarmentCategory.objects.bulk_create([
+        GarmentCategory(
             shop=shop, name=cat_name, icon=icon, display_order=order_index,
             tags=category_tags(cat_name),
         )
-        categories[cat_name] = category
+        for order_index, (cat_name, icon, _items) in enumerate(CATALOGUE, start=1)
+    ])
+    categories = {c.name: c for c in cat_objs}
+    item_objs = []
+    for cat_name, _icon, items in CATALOGUE:
+        category = categories[cat_name]
         for item_index, (name, price, unit) in enumerate(items, start=1):
-            GarmentItem.objects.create(
+            item_objs.append(GarmentItem(
                 shop=shop,
-                category=category, name=name, price=round(float(price) * price_mult, 2), unit=unit,
+                category=category,
+                name=name,
+                price=round(float(price) * price_mult, 2),
+                unit=unit,
                 display_order=item_index,
                 tags=item_tags(cat_name, name, unit),
                 image_url=ITEM_IMAGES.get(name, ''),
-            )
-            total_items += 1
+            ))
+    GarmentItem.objects.bulk_create(item_objs)
+    total_items = len(item_objs)
 
     if cfg.get('stress'):
         seed_stress_catalog(shop)
+        total_items += 100
 
     print('Seeding Service Areas & Time Slots...')
-    for area in cfg['areas']:
-        ServiceArea.objects.create(shop=shop, name=area, pin_code=shop.pin_code)
-    for kind in (TimeSlot.PICKUP, TimeSlot.DELIVERY):
-        for start, end in DEFAULT_SLOTS:
-            TimeSlot.objects.create(shop=shop, kind=kind, start_time=start, end_time=end, capacity=None)
+    ServiceArea.objects.bulk_create([
+        ServiceArea(shop=shop, name=area, pin_code=shop.pin_code)
+        for area in cfg['areas']
+    ])
+    TimeSlot.objects.bulk_create([
+        TimeSlot(shop=shop, kind=kind, start_time=start, end_time=end, capacity=None)
+        for kind in (TimeSlot.PICKUP, TimeSlot.DELIVERY)
+        for start, end in DEFAULT_SLOTS
+    ])
 
     print('Seeding Customers...')
-    customers = []
     signup_base = timezone.now()
-    for idx, (name, phone, email, addr, area) in enumerate(RAW_CUSTOMERS[cfg['customers']]):
-        c = Customer.objects.create(
+    raw_custs = RAW_CUSTOMERS[cfg['customers']]
+    customers = Customer.objects.bulk_create([
+        Customer(
             shop=shop,
             name=name,
             phone=phone,
@@ -355,10 +366,10 @@ def seed_shop(cfg):
             total_spent=0.0,
             due_amount=0.0,
         )
-        # Distribute signup dates: the first 3 registered today, the rest stagger over 90 days
-        created_at = signup_base - timedelta(days=max((idx - 2) * 2, 0))
-        Customer.objects.filter(pk=c.pk).update(created_at=created_at)
-        customers.append(c)
+        for name, phone, email, addr, area in raw_custs
+    ])
+    for idx, c in enumerate(customers):
+        c.created_at = signup_base - timedelta(days=max((idx - 2) * 2, 0))
 
     print('Seeding Staff Members across roles...')
     staff_data = [
@@ -381,14 +392,14 @@ def seed_shop(cfg):
         ('Rajesh Bind', 'Dry Cleaning', '9766001122', 17500.0, False, 'INACTIVE', date(2025, 4, 1)),
         ('Vinod Rawat', 'Delivery Driver', '9777112233', 15000.0, False, 'INACTIVE', date(2025, 5, 20)),
     ]
-    staff_objs = [
-        Staff.objects.create(
+    staff_objs = Staff.objects.bulk_create([
+        Staff(
             shop=shop,
             name=name, role=role, phone=phone, monthly_wage=wage,
             has_app_login=app_login, status=status, start_date=s_date,
         )
         for name, role, phone, wage, app_login, status, s_date in staff_data[cfg['staff']]
-    ]
+    ])
 
     delivery_drivers = [s for s in staff_objs if s.role == 'Delivery Driver']
 
@@ -487,8 +498,12 @@ def seed_shop(cfg):
     orders_to_create.sort(key=lambda x: x['placed_at'])
 
     customer_totals = {c.pk: {'orders': 0, 'spent': 0.0, 'due': 0.0} for c in customers}
+    prefix = shop.order_prefix or 'SHOP'
+    order_objs = []
+    per_order_meta = []
+    today_count = 0
 
-    for ord_info in orders_to_create:
+    for seq_idx, ord_info in enumerate(orders_to_create, start=1):
         customer = ord_info['customer']
         status = ord_info['status']
         pay_status = ord_info['pay_status']
@@ -498,10 +513,13 @@ def seed_shop(cfg):
         placed_at = ord_info['placed_at']
         sched_date = ord_info['sched_date']
         i = ord_info['idx']
+        if placed_at.date() == today:
+            today_count += 1
 
         source = random.choice(OrderSource.values)
         order = Order(
             shop=shop,
+            order_number=f"{prefix}-{seq_idx:05d}",
             customer=customer,
             customer_name=customer.name,
             customer_phone=customer.phone,
@@ -533,32 +551,16 @@ def seed_shop(cfg):
                 at = placed_at + timedelta(minutes=step * 40)
                 setattr(order, field, at)
                 stage_events.append((stage, at))
-        order.save()
-
-        OrderAuditLog.objects.bulk_create([
-            OrderAuditLog(shop=shop, order=order, status=stage, title=OrderStatus(stage).label, created_at=at)
-            for stage, at in stage_events
-        ])
 
         # 2 to 4 items per order
         chosen_items = random.sample(all_items, random.randint(2, 4))
         subtotal = 0.0
+        item_rows = []
         for garment in chosen_items:
             qty = random.randint(1, 4)
             line_total = qty * garment.price
             subtotal += line_total
-            OrderItem.objects.create(
-                shop=shop,
-                order=order,
-                item=garment,
-                item_title=garment.name,
-                service_type=garment.category.name,
-                status=status,
-                quantity=qty,
-                unit=garment.unit,
-                unit_price=garment.price,
-                total_price=line_total,
-            )
+            item_rows.append((garment, qty, line_total))
 
         if express:
             subtotal = round(subtotal * shop.express_multiplier, 2)
@@ -574,10 +576,8 @@ def seed_shop(cfg):
             order.paid_amount = 0.0
 
         order.due_amount = round(order.total_amount - order.paid_amount, 2)
-        order.save()
-
-        # Update auto_now_add created_at
-        Order.objects.filter(pk=order.pk).update(created_at=placed_at)
+        order_objs.append(order)
+        per_order_meta.append((stage_events, item_rows))
 
         # Accumulate into customer totals
         if status != OrderStatus.CANCELLED:
@@ -585,13 +585,42 @@ def seed_shop(cfg):
             customer_totals[customer.pk]['spent'] += order.paid_amount
             customer_totals[customer.pk]['due'] += order.due_amount
 
-    # Write aggregated customer figures
-    for cust_pk, stats in customer_totals.items():
-        Customer.objects.filter(pk=cust_pk).update(
-            total_orders=stats['orders'],
-            total_spent=round(stats['spent'], 2),
-            due_amount=round(stats['due'], 2),
-        )
+    ShopOrderSequence.objects.update_or_create(shop=shop, defaults={'last_number': len(order_objs)})
+    created_orders = Order.objects.bulk_create(order_objs)
+    for order in created_orders:
+        order.created_at = order.placed_at
+    Order.objects.bulk_update(created_orders, ['created_at'])
+
+    audit_logs = []
+    order_items = []
+    for order, (stage_events, item_rows) in zip(created_orders, per_order_meta):
+        for stage, at in stage_events:
+            audit_logs.append(OrderAuditLog(
+                shop=shop, order=order, status=stage, title=OrderStatus(stage).label, created_at=at,
+            ))
+        for garment, qty, line_total in item_rows:
+            order_items.append(OrderItem(
+                shop=shop,
+                order=order,
+                item=garment,
+                item_title=garment.name,
+                service_type=garment.category.name,
+                status=order.status,
+                quantity=qty,
+                unit=garment.unit,
+                unit_price=garment.price,
+                total_price=line_total,
+            ))
+    OrderAuditLog.objects.bulk_create(audit_logs)
+    OrderItem.objects.bulk_create(order_items)
+
+    # Write aggregated customer figures and historical signup timestamps in one roundtrip
+    for c in customers:
+        stats = customer_totals[c.pk]
+        c.total_orders = stats['orders']
+        c.total_spent = round(stats['spent'], 2)
+        c.due_amount = round(stats['due'], 2)
+    Customer.objects.bulk_update(customers, ['created_at', 'total_orders', 'total_spent', 'due_amount'])
 
     print('Seeding Attendance for all staff over 70 days...')
     attendance_days = 70
@@ -620,16 +649,19 @@ def seed_shop(cfg):
     print('Seeding Salary Payments & Advances...')
     this_month = today.replace(day=1)
     last_month = (this_month - timedelta(days=1)).replace(day=1)
-    salary_payments = 0
+    days_in_last_month = calendar.monthrange(last_month.year, last_month.month)[1]
+    worked_by_staff = {}
+    for rec in attendance_records:
+        if last_month <= rec.date < this_month:
+            worked_by_staff.setdefault(rec.staff_id, []).append(rec.day_value)
+
+    salary_payment_objs = []
+    salary_advance_objs = []
     for index, staff in enumerate(staff_objs):
-        worked = Attendance.objects.filter(
-            staff=staff, date__gte=last_month, date__lt=this_month
-        )
-        days_in_last_month = calendar.monthrange(last_month.year, last_month.month)[1]
         daily_rate = staff.monthly_wage / days_in_last_month
-        earned = sum(a.day_value for a in worked) * daily_rate
+        earned = sum(worked_by_staff.get(staff.pk, ())) * daily_rate
         if earned:
-            SalaryPayment.objects.create(
+            salary_payment_objs.append(SalaryPayment(
                 shop=shop,
                 staff=staff,
                 month=last_month,
@@ -637,12 +669,11 @@ def seed_shop(cfg):
                 paid_on=timezone.now() - timedelta(days=today.day + 1),
                 method='BANK_TRANSFER',
                 note='Full settlement for previous month',
-            )
-            salary_payments += 1
+            ))
 
         # Current month partials and advances
         if index % 3 != 0 and staff.status == 'ACTIVE':
-            SalaryPayment.objects.create(
+            salary_payment_objs.append(SalaryPayment(
                 shop=shop,
                 staff=staff,
                 month=this_month,
@@ -650,10 +681,9 @@ def seed_shop(cfg):
                 paid_on=timezone.now() - timedelta(days=2),
                 method='CASH',
                 note='Mid-month salary advance/partial',
-            )
-            salary_payments += 1
+            ))
             if index % 3 == 1:
-                SalaryAdvance.objects.create(
+                salary_advance_objs.append(SalaryAdvance(
                     shop=shop,
                     staff=staff,
                     month=this_month,
@@ -661,7 +691,9 @@ def seed_shop(cfg):
                     paid_on=timezone.now() - timedelta(days=5),
                     method='CASH',
                     note='Festival advance',
-                )
+                ))
+    SalaryPayment.objects.bulk_create(salary_payment_objs)
+    SalaryAdvance.objects.bulk_create(salary_advance_objs)
 
     print('Seeding Operational Expenses...')
     expenses_data = [
@@ -690,8 +722,8 @@ def seed_shop(cfg):
         ('Delivery Helmets & Reflective Jackets', ExpenseCategory.MAINTENANCE, 2200.0, 'UPI', 55),
         ('Customer Garment Loss Goodwill Claim Settlement', ExpenseCategory.OTHER, 1500.0, 'UPI', 58),
     ]
-    for title, cat, amount, method, days_ago in expenses_data[:cfg['expenses']]:
-        Expense.objects.create(
+    expense_objs = Expense.objects.bulk_create([
+        Expense(
             shop=shop,
             title=title,
             category=cat,
@@ -699,12 +731,15 @@ def seed_shop(cfg):
             payment_method=method,
             date=timezone.now() - timedelta(days=days_ago),
         )
+        for title, cat, amount, method, days_ago in expenses_data[:cfg['expenses']]
+    ])
 
     print('Seeding Credits...')
-    credit_categories = {
-        name: CreditCategory.objects.create(shop=shop, name=name, display_order=order)
+    cc_objs = CreditCategory.objects.bulk_create([
+        CreditCategory(shop=shop, name=name, display_order=order)
         for order, name in enumerate(DEFAULT_CREDIT_CATEGORIES)
-    }
+    ])
+    credit_categories = {c.name: c for c in cc_objs}
     credits_data = [
         ('Hotel Royal Orchid - Monthly Linen Advance', 'Customer Advance', 25000.0, 'BANK_TRANSFER', 3, 'Monthly contract advance'),
         ('Bulk Doorstep Delivery Collections', 'Delivery Charges', 2450.0, 'UPI', 6, 'App-based courier delivery top-ups'),
@@ -723,8 +758,8 @@ def seed_shop(cfg):
         ('Service Apartment Bed Linen Initial Deposit', 'Customer Advance', 15000.0, 'BANK_TRANSFER', 50, 'New contract security deposit'),
         ('Shoe Spa Master Restoration Package Inflows', 'Dry Cleaning Income', 4200.0, 'UPI', 54, 'Leather boots and sneaker restorations'),
     ]
-    for title, cat, amount, method, days_ago, notes in credits_data[:cfg['credits']]:
-        Credit.objects.create(
+    credit_objs = Credit.objects.bulk_create([
+        Credit(
             shop=shop,
             title=title,
             category=credit_categories[cat],
@@ -733,14 +768,16 @@ def seed_shop(cfg):
             date=timezone.now() - timedelta(days=days_ago),
             notes=notes,
         )
+        for title, cat, amount, method, days_ago, notes in credits_data[:cfg['credits']]
+    ])
 
-    print(f"   - {Customer.objects.filter(shop=shop).count()} customers")
-    print(f"   - {Order.objects.filter(shop=shop).count()} orders ({Order.objects.filter(shop=shop, placed_at__date=today).count()} placed today)")
-    print(f"   - {Staff.objects.filter(shop=shop).count()} staff")
-    print(f"   - {Expense.objects.filter(shop=shop).count()} expenses, {Credit.objects.filter(shop=shop).count()} credits")
-    print(f"   - {Attendance.objects.filter(shop=shop).count()} attendance records over {attendance_days} days")
-    print(f"   - {SalaryPayment.objects.filter(shop=shop).count()} salary payments, {SalaryAdvance.objects.filter(shop=shop).count()} advances")
-    print(f"   - {GarmentItem.objects.filter(shop=shop).count()} items across {GarmentCategory.objects.filter(shop=shop).count()} categories")
+    print(f"   - {len(customers)} customers")
+    print(f"   - {len(created_orders)} orders ({today_count} placed today)")
+    print(f"   - {len(staff_objs)} staff")
+    print(f"   - {len(expense_objs)} expenses, {len(credit_objs)} credits")
+    print(f"   - {len(attendance_records)} attendance records over {attendance_days} days")
+    print(f"   - {len(salary_payment_objs)} salary payments, {len(salary_advance_objs)} advances")
+    print(f"   - {total_items} items across {len(cat_objs) + (100 if cfg.get('stress') else 0)} categories")
 
 
 def seed():
