@@ -160,6 +160,9 @@ class OrderMediaSerializer(TenantModelSerializer):
     def get_url(self, obj):
         if obj.status != OrderMedia.READY:
             return None
+        prefetched = self.context.get('media_urls')
+        if prefetched and str(obj.id) in prefetched:
+            return prefetched[str(obj.id)]
         from .media_storage import get_storage
         return get_storage().read_url(obj, self.context.get('request'))
 
