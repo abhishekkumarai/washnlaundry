@@ -532,7 +532,7 @@ class CsvRenderer(BaseRenderer):
 
 class GarmentCategoryViewSet(viewsets.ModelViewSet):
     permission_classes = [IsOwnerOrStaffReadOnly]
-    queryset = GarmentCategory.objects.all().order_by('display_order')
+    queryset = GarmentCategory.objects.prefetch_related('items', 'items__category').all().order_by('display_order')
     serializer_class = GarmentCategorySerializer
 
     def get_queryset(self):
