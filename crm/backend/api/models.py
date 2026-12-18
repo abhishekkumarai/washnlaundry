@@ -384,13 +384,26 @@ class GarmentCategory(TenantModel):
         verbose_name_plural = 'Garment categories'
         unique_together = ('shop', 'name')
 
+    def _active_items_cached(self):
+        cache = getattr(self, '_prefetched_objects_cache', None)
+        if cache and 'items' in cache:
+            return [item for item in cache['items'] if item.is_active]
+        return None
+
     @property
     def item_count(self):
+        cached = self._active_items_cached()
+        if cached is not None:
+            return len(cached)
         return self.items.filter(is_active=True).count()
 
     @property
     def price_range(self):
-        prices = list(self.items.filter(is_active=True).values_list('price', flat=True))
+        cached = self._active_items_cached()
+        if cached is not None:
+            prices = [item.price for item in cached]
+        else:
+            prices = list(self.items.filter(is_active=True).values_list('price', flat=True))
         return {'min': min(prices), 'max': max(prices)} if prices else {'min': 0, 'max': 0}
 
     def __str__(self):
