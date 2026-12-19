@@ -6,7 +6,15 @@ import 'package:provider/provider.dart';
 import 'models/order_model.dart';
 import 'providers/app_provider.dart';
 import 'providers/auth_provider.dart';
+import 'providers/portal_provider.dart';
 import 'screens/attendance_screen.dart';
+import 'screens/portal/portal_addresses_screen.dart';
+import 'screens/portal/portal_book_screen.dart';
+import 'screens/portal/portal_entry_screens.dart';
+import 'screens/portal/portal_help_screens.dart';
+import 'screens/portal/portal_location_screen.dart';
+import 'screens/portal/portal_orders_screens.dart';
+import 'screens/portal/portal_profile_screen.dart';
 import 'screens/auth_link_screens.dart';
 import 'screens/chat_screen.dart';
 import 'screens/credits_screen.dart';
@@ -109,8 +117,8 @@ Widget _buildOrderDetail(BuildContext c, String id, {required String backTo}) {
 /// `Shop.*_enabled`, off by default). Decided here rather than in a route
 /// `redirect`, because a fresh page load reaches this before the shop has
 /// loaded: `watch` re-runs it once the shop arrives, like [_buildOrderDetail].
-Widget _buildShopFeature(BuildContext c, bool Function(AppProvider) enabled,
-    int navIndex, Widget screen) {
+Widget _buildShopFeature(
+    BuildContext c, bool Function(AppProvider) enabled, int navIndex, Widget screen) {
   final provider = c.watch<AppProvider>();
   if (enabled(provider)) {
     return _section(c, navIndex, screen);
@@ -135,13 +143,11 @@ List<RouteBase> appRoutes() => [
       // Links from the confirmation / password-reset emails (public).
       GoRoute(
         path: '/verify',
-        builder: (_, s) =>
-            VerifyEmailScreen(token: s.uri.queryParameters['token']),
+        builder: (_, s) => VerifyEmailScreen(token: s.uri.queryParameters['token']),
       ),
       GoRoute(
         path: '/reset',
-        builder: (_, s) =>
-            ResetPasswordScreen(token: s.uri.queryParameters['token']),
+        builder: (_, s) => ResetPasswordScreen(token: s.uri.queryParameters['token']),
       ),
       // Sign-up for a Google account with no staff or customer record yet.
       GoRoute(path: '/my/start', builder: (_, __) => const CustomerStartScreen()),
@@ -165,8 +171,7 @@ List<RouteBase> appRoutes() => [
       ),
       GoRoute(
         path: '/orders/:id',
-        builder: (c, s) =>
-            _buildOrderDetail(c, s.pathParameters['id']!, backTo: '/orders'),
+        builder: (c, s) => _buildOrderDetail(c, s.pathParameters['id']!, backTo: '/orders'),
       ),
       GoRoute(
         path: '/customers',
@@ -194,11 +199,8 @@ List<RouteBase> appRoutes() => [
       ),
       GoRoute(
         path: '/settings',
-        builder: (c, s) => _section(
-            c,
-            13,
-            SettingsScreen(
-                initialTab: s.uri.queryParameters['tab'])),
+        builder: (c, s) =>
+            _section(c, 13, SettingsScreen(initialTab: s.uri.queryParameters['tab'])),
       ),
       GoRoute(
         path: '/credits',
@@ -211,14 +213,13 @@ List<RouteBase> appRoutes() => [
       GoRoute(
         path: '/chat',
         // Only for a shop with Chat switched on (off by default).
-        builder: (c, s) => _buildShopFeature(
-            c, (p) => p.chatEnabled, 16, const ChatScreen()),
+        builder: (c, s) => _buildShopFeature(c, (p) => p.chatEnabled, 16, const ChatScreen()),
       ),
       GoRoute(
         path: '/social',
         // Only for a shop with Social Suite switched on (off by default).
-        builder: (c, s) => _buildShopFeature(
-            c, (p) => p.socialSuiteEnabled, 17, const SocialSuiteScreen()),
+        builder: (c, s) =>
+            _buildShopFeature(c, (p) => p.socialSuiteEnabled, 17, const SocialSuiteScreen()),
       ),
       GoRoute(
         path: '/scan',
@@ -247,8 +248,7 @@ String homeFor(String? role) => switch (role) {
 /// owner-only. Mirrors the API's IsOwner permissions in api/auth.py.
 const staffRoutes = ['/new-order', '/orders', '/customers', '/scan', '/profile'];
 
-bool _staffMayOpen(String loc) =>
-    staffRoutes.any((r) => loc == r || loc.startsWith('$r/'));
+bool _staffMayOpen(String loc) => staffRoutes.any((r) => loc == r || loc.startsWith('$r/'));
 
 /// The auth + role gate. Signed-out visits go to `/login`; once the backend
 /// has said who the user is (`AuthProvider.role`), owners get the CRM, staff
@@ -285,6 +285,69 @@ String? authRedirectFor(AuthProvider auth, String loc) {
   return null;
 }
 
+// ── Customer portal (customer.washnlaundry.com, KAN-221) ─────────────────────
+// That host gets its own routes and gate, decided by host and not only by role,
+// so no CRM screen is reachable there whoever signs in.
+
+List<RouteBase> portalRoutes() => [
+      GoRoute(path: '/', redirect: (_, __) => '/book'),
+      GoRoute(path: '/login', builder: (_, __) => const PortalLoginScreen()),
+      GoRoute(
+        path: '/verify',
+        builder: (_, s) => VerifyEmailScreen(token: s.uri.queryParameters['token']),
+      ),
+      GoRoute(
+        path: '/reset',
+        builder: (_, s) => ResetPasswordScreen(token: s.uri.queryParameters['token']),
+      ),
+      GoRoute(path: '/location', builder: (_, __) => const PortalLocationScreen()),
+      GoRoute(path: '/find', builder: (_, __) => const FindShopScreen()),
+      GoRoute(
+        path: '/s/:slug',
+        builder: (_, s) => ShopLinkScreen(slug: s.pathParameters['slug']!),
+      ),
+      GoRoute(path: '/join', builder: (_, __) => const JoinShopScreen()),
+      // The old account overview folded into Profile.
+      GoRoute(path: '/account', redirect: (_, __) => '/profile'),
+      GoRoute(path: '/book', builder: (_, __) => const PortalBookScreen()),
+      GoRoute(path: '/orders', builder: (_, __) => const PortalOrdersScreen()),
+      GoRoute(
+        path: '/orders/:no',
+        builder: (_, s) => PortalOrderDetailScreen(
+          orderNumber: s.pathParameters['no']!,
+          justBooked: s.uri.queryParameters['placed'] == '1' || s.uri.queryParameters['new'] == '1',
+        ),
+      ),
+      GoRoute(path: '/profile', builder: (_, __) => const PortalProfileScreen()),
+      GoRoute(path: '/addresses', builder: (_, __) => const PortalAddressesScreen()),
+      GoRoute(path: '/help', builder: (_, __) => const PortalHelpScreen()),
+      GoRoute(
+        path: '/help/report',
+        builder: (_, s) => PortalReportIssueScreen(orderNumber: s.uri.queryParameters['order']),
+      ),
+    ];
+
+/// The portal's gate, in the order of the flow (crm/docs/customer-portal-flow.md):
+/// sign in → your location → nearby laundries → laundry page / join → booking.
+/// Signed out, only sign-in, the email links and a shop's own `/s/<slug>` link
+/// (which remembers the shop and goes on to sign-in) open. Signed in with no
+/// laundry chosen: `/location` until a location is remembered, then `/find`.
+/// Everything else needs that laundry and to be its customer (else `/join`);
+/// once all that is done, home is `/book`. The setup-shop page never shows here.
+@visibleForTesting
+String? portalRedirectFor(AuthProvider auth, PortalProvider portal, String loc) {
+  if (auth.initializing || portal.restoring) return null;
+  if (loc == '/verify' || loc == '/reset' || loc.startsWith('/s/')) return null;
+  if (!auth.isSignedIn) return loc == '/login' ? null : '/login';
+  if (auth.role == null) return null; // /api/me/ still loading (main.dart shows a spinner)
+  if (loc == '/location') return null;
+  if (loc == '/find') return portal.hasLocation ? null : '/location';
+  if (portal.shopSlug == null) return portal.hasLocation ? '/find' : '/location';
+  if (auth.serverRole != 'customer') return loc == '/join' ? null : '/join';
+  if (loc == '/join' || loc == '/login') return '/book';
+  return null;
+}
+
 /// The real router, wrapping [appRoutes] with the auth gate.
 ///
 /// `redirect`/`refreshListenable` gate on [AuthProvider.isSignedIn] and
@@ -292,21 +355,43 @@ String? authRedirectFor(AuthProvider auth, String loc) {
 /// both valid ways to sign in (Demo Mode is always `staff`); the gate applies
 /// the same whether or not `GOOGLE_CLIENT_ID` is configured, so Demo Mode
 /// works, and Sign Out, in every local run.
-GoRouter buildRouter(AuthProvider auth) => GoRouter(
-      initialLocation: '/dashboard',
-      refreshListenable: auth,
-      redirect: (context, state) => authRedirect(auth, state),
-      errorBuilder: (context, state) => Scaffold(
-        backgroundColor: const Color(0xFFF8F7F5),
-        body: Center(
-          child: ErrorState(
-            statusCode: 404,
-            title: 'Page Not Found',
-            message: 'The page "${state.uri.path}" could not be found.',
-            onRetry: () => context.go(homeFor(auth.role)),
-            onHome: () => context.go(homeFor(auth.role)),
+///
+/// With a [portal] (the customer host, see `main.dart`) it serves
+/// [portalRoutes] behind [portalRedirectFor] instead.
+GoRouter buildRouter(AuthProvider auth, {PortalProvider? portal}) => portal != null
+    ? GoRouter(
+        initialLocation: '/book',
+        refreshListenable: Listenable.merge([auth, portal]),
+        redirect: (context, state) => portalRedirectFor(auth, portal, state.matchedLocation),
+        errorBuilder: (context, state) => Scaffold(
+          backgroundColor: const Color(0xFFF8F7F5),
+          body: Center(
+            child: ErrorState(
+              statusCode: 404,
+              title: 'Page Not Found',
+              message: 'The page "${state.uri.path}" could not be found.',
+              onRetry: () => context.go('/book'),
+              onHome: () => context.go('/book'),
+            ),
           ),
         ),
-      ),
-      routes: appRoutes(),
-    );
+        routes: portalRoutes(),
+      )
+    : GoRouter(
+        initialLocation: '/dashboard',
+        refreshListenable: auth,
+        redirect: (context, state) => authRedirect(auth, state),
+        errorBuilder: (context, state) => Scaffold(
+          backgroundColor: const Color(0xFFF8F7F5),
+          body: Center(
+            child: ErrorState(
+              statusCode: 404,
+              title: 'Page Not Found',
+              message: 'The page "${state.uri.path}" could not be found.',
+              onRetry: () => context.go(homeFor(auth.role)),
+              onHome: () => context.go(homeFor(auth.role)),
+            ),
+          ),
+        ),
+        routes: appRoutes(),
+      );

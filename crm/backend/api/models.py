@@ -129,6 +129,9 @@ class Shop(models.Model):
     # SocialSuiteEnabled) and the AI support Chat (the /api/rag/chat/ proxy).
     social_suite_enabled = models.BooleanField(default=False)
     chat_enabled = models.BooleanField(default=False)
+    # Customer portal: the shop is listed in "Find your laundry" and customers can
+    # join and book through its /s/<slug> link. The owner switches it on.
+    accepts_online_customers = models.BooleanField(default=False)
 
     # Minutes before a slot starts after which customers can no longer book it.
     pickup_buffer_minutes = models.IntegerField(default=30)
@@ -303,6 +306,70 @@ class Customer(TenantModel):
         return f"{self.name} ({self.phone})"
 
 
+class CustomerAddress(TenantModel):
+    """A saved pickup address in a customer's address book (customer portal).
+
+    Orders copy the address they were booked with (Order.address/pin_code/latitude/
+    longitude), so editing or deleting a row here never rewrites history.
+    """
+    HOME, WORK, OTHER = 'HOME', 'WORK', 'OTHER'
+    LABEL_CHOICES = [(HOME, 'Home'), (WORK, 'Work'), (OTHER, 'Other')]
+
+    shop = models.ForeignKey(Shop, on_delete=models.CASCADE, null=True, blank=True, related_name='customer_addresses', db_index=True)
+    customer = models.ForeignKey(Customer, on_delete=models.CASCADE, related_name='addresses')
+    label = models.CharField(max_length=10, choices=LABEL_CHOICES, default=HOME)
+    address = models.TextField()
+    landmark = models.CharField(max_length=255, blank=True, default='')
+    area = models.CharField(max_length=120, blank=True, default='')
+    pin_code = models.CharField(max_length=12)
+    latitude = models.FloatField(null=True, blank=True)
+    longitude = models.FloatField(null=True, blank=True)
+    is_default = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-is_default', 'created_at']
+
+    def save(self, *args, **kwargs):
+        if not getattr(self, 'shop_id', None) and getattr(self, 'customer_id', None):
+            self.shop = self.customer.shop
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.get_label_display()}: {self.address[:40]}"
+
+
+class OrderIssue(TenantModel):
+    """A problem a customer reported on one of their orders from the portal's Help
+    page (missing item, damage...). The shop is emailed; it is handled in Django
+    admin for now (no CRM screen yet)."""
+    MISSING, DAMAGED, LATE, BILLING, STAIN, OTHER = 'MISSING', 'DAMAGED', 'LATE', 'BILLING', 'STAIN', 'OTHER'
+    CATEGORY_CHOICES = [(MISSING, 'Missing item'), (DAMAGED, 'Damaged item'),
+                        (LATE, 'Late pickup or delivery'), (BILLING, 'Billing'),
+                        (STAIN, 'Stain not removed'), (OTHER, 'Something else')]
+    OPEN, RESOLVED = 'OPEN', 'RESOLVED'
+    STATUS_CHOICES = [(OPEN, 'Open'), (RESOLVED, 'Resolved')]
+
+    shop = models.ForeignKey(Shop, on_delete=models.CASCADE, null=True, blank=True, related_name='order_issues', db_index=True)
+    order = models.ForeignKey('Order', on_delete=models.CASCADE, related_name='issues')
+    customer = models.ForeignKey(Customer, on_delete=models.CASCADE, related_name='order_issues')
+    category = models.CharField(max_length=10, choices=CATEGORY_CHOICES)
+    message = models.TextField(max_length=500)
+    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default=OPEN)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def save(self, *args, **kwargs):
+        if not getattr(self, 'shop_id', None) and getattr(self, 'order_id', None):
+            self.shop = self.order.shop
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.get_category_display()} on {self.order.order_number}"
+
+
 # ── Service catalogue ─────────────────────────────────────────────────────────
 
 class GarmentCategory(TenantModel):
@@ -413,6 +480,14 @@ class Order(TenantModel):
     pickup_date = models.DateField(null=True, blank=True)
     pickup_time = models.TimeField(null=True, blank=True)
     address = models.TextField(blank=True, default='')
+    # Copied from the customer's chosen address when they book, so editing the
+    # address book later never rewrites where an old order was picked up.
+    pin_code = models.CharField(max_length=12, blank=True, default='')
+    latitude = models.FloatField(null=True, blank=True)
+    longitude = models.FloatField(null=True, blank=True)
+    # Client-sent key on customer bookings: a retried or double-tapped submit
+    # returns the first order instead of creating a second one.
+    idempotency_key = models.CharField(max_length=64, null=True, blank=True)
     assigned_agent = models.ForeignKey(
         'Staff', on_delete=models.SET_NULL, null=True, blank=True, related_name='assigned_orders'
     )
@@ -431,6 +506,11 @@ class Order(TenantModel):
 
     class Meta:
         unique_together = ('shop', 'order_number')
+        constraints = [
+            models.UniqueConstraint(
+                fields=['shop', 'idempotency_key'], name='order_unique_idempotency_key',
+                condition=models.Q(idempotency_key__isnull=False)),
+        ]
 
     STATUS_TIMESTAMP_FIELD = {
         OrderStatus.PLACED: 'placed_at',
@@ -878,7 +958,16 @@ class EmailLinkRequest(TenantModel):
             return False
         if self.customer.email and self.customer.email.lower() != self.email.lower():
             return False
-        Customer.objects.filter(pk=self.customer_id).update(email=self.email.lower())
+        Customer.all_objects.filter(pk=self.customer_id).update(email=self.email.lower())
+        # A portal customer (KAN-217) also becomes a member of the shop, so they
+        # resolve to it without an X-Tenant-ID header.
+        from django.contrib.auth import get_user_model
+        user = get_user_model().objects.filter(username__iexact=self.email).first()
+        if user and self.shop_id:
+            ShopMembership.objects.get_or_create(
+                user=user, shop_id=self.shop_id,
+                defaults={'role': ShopRole.CUSTOMER, 'is_active': True,
+                          'is_default': not ShopMembership.objects.filter(user=user).exists()})
         self.status = self.APPROVED
         self.resolved_at = timezone.now()
         self.save(update_fields=['status', 'resolved_at'])
@@ -886,6 +975,26 @@ class EmailLinkRequest(TenantModel):
 
     def __str__(self):
         return f"{self.email} -> {self.customer} [{self.status}]"
+
+
+class EmailOtp(models.Model):
+    """A one-time sign-in code sent to an email (customer portal, KAN-216).
+
+    Only a keyed hash of the code is stored. A code is single use, expires, and
+    allows a few wrong guesses before it is burned (see api/otp.py).
+    """
+    email = models.EmailField(db_index=True)
+    code_hash = models.CharField(max_length=128)
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
+    attempts = models.IntegerField(default=0)
+    used_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"{self.email} code ({'used' if self.used_at else 'open'})"
 
 
 # ── Meta & Social Suite (KAN-Meta) ───────────────────────────────────────────

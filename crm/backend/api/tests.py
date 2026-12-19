@@ -2548,6 +2548,58 @@ class CustomerPortalTests(TestCase):
         self.assertEqual(self.client.get('/api/customer/orders/WL-2/', **self.auth).status_code, 404)
         self.assertEqual(self.client.get('/api/customer/orders/WL-1/', **self.auth).status_code, 200)
 
+    def test_state_splits_current_and_past_orders(self):
+        Order.objects.create(order_number='WL-3', customer=self.alice, customer_name='Alice',
+                             status=OrderStatus.DELIVERED)
+        Order.objects.create(order_number='WL-4', customer=self.alice, customer_name='Alice',
+                             status=OrderStatus.CANCELLED)
+        get = lambda state: [o['order_number'] for o in self.client.get(
+            '/api/customer/orders/', {'state': state, 'page': 1}, **self.auth).json()['orders']]
+        self.assertEqual(get('current'), ['WL-1'])
+        self.assertEqual(sorted(get('past')), ['WL-3', 'WL-4'])
+        res = self.client.get('/api/customer/orders/', {'state': 'later'}, **self.auth)
+        self.assertEqual(res.status_code, 400)
+
+    def test_report_issue_on_own_order_emails_the_shop(self):
+        from unittest import mock
+        from .models import OrderIssue
+        shop = self.order.shop
+        shop.email = 'shop@example.com'
+        shop.save()
+        url = '/api/customer/orders/WL-1/issues/'
+        post = lambda body: self.client.post(url, body, content_type='application/json', **self.auth)
+        with mock.patch('api.services.email_service.EmailService.send',
+                        return_value=(True, None)) as send, \
+                self.captureOnCommitCallbacks(execute=True):
+            res = post({'category': 'missing', 'message': 'One sock short.'})
+        self.assertEqual(res.status_code, 201)
+        issue = OrderIssue.objects.get()
+        self.assertEqual((issue.order, issue.customer, issue.category, issue.status),
+                         (self.order, self.alice, 'MISSING', 'OPEN'))
+        self.assertEqual(send.call_args[0][0], 'shop@example.com')
+        self.assertIn('One sock short.', send.call_args[0][2])
+        # Bad input.
+        self.assertEqual(post({'category': 'nope', 'message': 'x'}).status_code, 400)
+        self.assertEqual(post({'category': 'BILLING', 'message': '  '}).status_code, 400)
+        self.assertEqual(post({'category': 'BILLING', 'message': 'x' * 501}).status_code, 400)
+
+    def test_report_issue_on_someone_elses_order_is_404(self):
+        from .models import OrderIssue
+        res = self.client.post('/api/customer/orders/WL-2/issues/',
+                               {'category': 'DAMAGED', 'message': 'Torn.'},
+                               content_type='application/json', **self.auth)
+        self.assertEqual(res.status_code, 404)
+        self.assertFalse(OrderIssue.objects.exists())
+
+    def test_report_issue_is_throttled(self):
+        from django.core.cache import cache
+        cache.clear()
+        post = lambda: self.client.post('/api/customer/orders/WL-1/issues/',
+                                        {'category': 'LATE', 'message': 'Still waiting.'},
+                                        content_type='application/json', **self.auth)
+        codes = [post().status_code for _ in range(6)]
+        self.assertEqual(codes, [201] * 5 + [429])
+
     def test_customer_signup_is_switched_off(self):
         self.verify.return_value = {'email': 'new@example.com', 'email_verified': True}
         res = self.client.post('/api/customer/me/', {'name': 'New', 'phone': '98765 43210'},
@@ -2671,21 +2723,39 @@ class RoleAuthTests(APITestCase):
         res = self.client.get('/api/customer/orders/', **self.auth)
         self.assertEqual([o['order_number'] for o in res.json()['orders']], ['WL-1'])
 
+    @override_settings(API_AUTH_ENFORCED=False)
+    def test_customer_orders_are_scoped_by_fk_not_phone(self):
+        # KAN-220: Bob's order carries Alice's phone (e.g. Alice changed her
+        # number to Bob's); she must still see only her own order.
+        Order.objects.create(order_number='WL-2', customer=self.bob, customer_name='Bob',
+                             customer_phone=self.alice.phone)
+        self.as_('alice@example.com')
+        res = self.client.get('/api/orders/', **self.auth)
+        self.assertEqual(res.status_code, 200, res.content)
+        body = res.json()
+        rows = body['results'] if isinstance(body, dict) else body
+        self.assertEqual([o['order_number'] for o in rows], ['WL-1'])
 
-    def test_customer_can_edit_own_profile_but_not_phone_or_email(self):
+
+    def test_customer_can_edit_own_profile_and_phone_but_not_email(self):
         self.as_('alice@example.com')
         res = self.client.patch('/api/customer/me/', {
             'address': '12 MG Road', 'landmark': 'Near the temple', 'preference': 'No starch',
-            'phone': '9000000000', 'email': 'evil@example.com'}, format='json', **self.auth)
+            'phone': '+91 90000 00000', 'email': 'evil@example.com'}, format='json', **self.auth)
         self.assertEqual(res.status_code, 200, res.content)
         self.alice.refresh_from_db()
         self.assertEqual((self.alice.address, self.alice.landmark, self.alice.preference),
                          ('12 MG Road', 'Near the temple', 'No starch'))
         self.assertEqual((self.alice.phone, self.alice.email.lower()),
-                         ('9111111111', 'alice@example.com'))
+                         ('9000000000', 'alice@example.com'))
         body = self.client.get('/api/me/', **self.auth).json()['customer']
         self.assertEqual((body['landmark'], body['preference'], body['phone']),
-                         ('Near the temple', 'No starch', '9111111111'))
+                         ('Near the temple', 'No starch', '9000000000'))
+        # Another customer's number, or a malformed one, is refused.
+        self.assertEqual(self.client.patch('/api/customer/me/', {'phone': self.bob.phone},
+                                           format='json', **self.auth).status_code, 409)
+        self.assertEqual(self.client.patch('/api/customer/me/', {'phone': '12345'},
+                                           format='json', **self.auth).status_code, 400)
         self.assertEqual(self.client.patch('/api/customer/me/', {'name': ' '}, format='json',
                                            **self.auth).status_code, 400)
         self.as_('stranger@example.com')
